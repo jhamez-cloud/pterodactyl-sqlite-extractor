@@ -1,5 +1,6 @@
 import json
 
+from app.config import Settings
 from app.sftp_sync import normalize_timestamp, parse_baileys_payload
 
 
@@ -99,3 +100,14 @@ def test_rejects_groups_and_protocol_messages():
 def test_normalizes_timestamp_formats():
     assert normalize_timestamp("2025-01-02 03:04:05 +00:00") == "2025-01-02T03:04:05.000Z"
     assert normalize_timestamp(1_735_781_045_000) == "2025-01-02T01:24:05.000Z"
+
+
+def test_normalizes_pasted_sftp_and_panel_paths():
+    settings = Settings(
+        _env_file=None,
+        sftp_host="sftp://node.example.com:2022",
+        remote_db_path="https://panel.example.com/server/abc/files/edit#/levanter/messages.db",
+    )
+
+    assert settings.sftp_host == "node.example.com"
+    assert settings.remote_db_path == "/levanter/messages.db"
