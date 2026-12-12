@@ -12,7 +12,10 @@ CREATE TABLE IF NOT EXISTS sync_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     last_remote_mtime REAL DEFAULT 0,
     last_raw_id INTEGER DEFAULT 0,
+    last_raw_source TEXT,
     last_source_fingerprint TEXT,
+    last_sync_mode TEXT,
+    last_download_bytes INTEGER NOT NULL DEFAULT 0,
     last_sync_status TEXT DEFAULT 'never',
     last_error TEXT,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
@@ -75,7 +78,10 @@ def web_db_session(path: Path | None = None) -> Iterator[sqlite3.Connection]:
 def _add_missing_columns(conn: sqlite3.Connection) -> None:
     migrations = {
         "sync_state": {
+            "last_raw_source": "TEXT",
             "last_source_fingerprint": "TEXT",
+            "last_sync_mode": "TEXT",
+            "last_download_bytes": "INTEGER NOT NULL DEFAULT 0",
             "last_error": "TEXT",
         },
         "chats": {
