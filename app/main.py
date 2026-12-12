@@ -172,7 +172,8 @@ def get_sync_status():
     with web_db_session() as db:
         row = db.execute(
             """
-            SELECT last_remote_mtime, last_raw_id, last_source_fingerprint,
+            SELECT last_remote_mtime, last_raw_id, last_raw_source, last_source_fingerprint,
+                   last_sync_mode, last_download_bytes,
                    last_sync_status, last_error, updated_at
             FROM sync_state
             WHERE id = 1

@@ -3,7 +3,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
+import socket
 import sqlite3
+import subprocess
 import threading
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -15,10 +18,23 @@ import paramiko
 
 from app.config import settings
 from app.database import init_web_db, web_db_session
+from app.remote_export import (
+    RemoteExportError,
+    cleanup_export,
+    ensure_export_plugin,
+    export_plugin_status,
+    request_export,
+    wait_for_export,
+)
 
 logger = logging.getLogger(__name__)
 
 _SYNC_LOCK = threading.Lock()
+
+_CURSOR_OVERLAP = 500
+_TAIL_CATCHUP_ROUNDS = 3
+_DOWNLOAD_CHUNK_SIZE = 1024 * 1024
+_PREFETCH_CONCURRENCY = 64
 
 _GROUP_SUFFIXES = ("@g.us", "@broadcast", "@newsletter")
 _MESSAGE_WRAPPERS = (
@@ -269,6 +285,78 @@ def _quote_sqlite_path(path: Path) -> str:
     return quote(str(path.resolve()), safe="/")
 
 
+def _sqlite_is_healthy(path: Path) -> bool:
+    try:
+        conn = sqlite3.connect(
+            f"file:{_quote_sqlite_path(path)}?mode=ro",
+            uri=True,
+            timeout=30,
+        )
+        try:
+            rows = conn.execute("PRAGMA quick_check").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.DatabaseError:
+        return False
+
+    return bool(rows) and all(str(row[0]).lower() == "ok" for row in rows)
+
+
+def _recover_snapshot(path: Path) -> None:
+    sqlite_cli = shutil.which("sqlite3")
+    if sqlite_cli is None:
+        raise RuntimeError(
+            "The downloaded SQLite snapshot was captured while the live database was being "
+            "written and needs repair, but the sqlite3 CLI is not installed. Install sqlite3 "
+            "or pause the WhatsApp bot while syncing."
+        )
+
+    recovered_path = Path(f"{path}.recovered")
+    recovered_path.unlink(missing_ok=True)
+
+    recover_proc = subprocess.Popen(
+        [sqlite_cli, f"file:{path}?mode=ro", ".recover"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    apply_proc = subprocess.Popen(
+        [sqlite_cli, str(recovered_path)],
+        stdin=recover_proc.stdout,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    if recover_proc.stdout is not None:
+        recover_proc.stdout.close()
+
+    apply_err = apply_proc.communicate()[1]
+    recover_err = recover_proc.communicate()[1]
+
+    try:
+        if recover_proc.returncode != 0 or apply_proc.returncode != 0:
+            detail = (apply_err or recover_err).decode("utf-8", errors="replace").strip()
+            reason = detail or "sqlite3 .recover failed"
+            raise RuntimeError(f"Could not repair the downloaded SQLite snapshot: {reason}")
+        if not _sqlite_is_healthy(recovered_path):
+            raise RuntimeError("sqlite3 .recover produced an unreadable snapshot")
+
+        os.replace(recovered_path, path)
+        for suffix in ("-wal", "-shm"):
+            Path(f"{path}{suffix}").unlink(missing_ok=True)
+    finally:
+        recovered_path.unlink(missing_ok=True)
+
+
+def _prepare_snapshot(path: Path) -> bool:
+    if _sqlite_is_healthy(path):
+        return False
+
+    logger.warning(
+        "Downloaded SQLite snapshot changed during transfer; rebuilding it with sqlite3 .recover"
+    )
+    _recover_snapshot(path)
+    return True
+
+
 def extract_new_messages(
     web_db: sqlite3.Connection,
     last_raw_id: int,
@@ -395,6 +483,39 @@ def _snapshot_fingerprint(sftp: paramiko.SFTPClient, remote_db_path: str) -> str
     return json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
 
 
+def _download_remote_file(
+    sftp: paramiko.SFTPClient,
+    remote_path: str,
+    local_path: Path,
+) -> None:
+    with sftp.open(remote_path, "rb") as remote, local_path.open("wb") as local:
+        initial_size = sftp.stat(remote_path).st_size
+        remote.prefetch(initial_size, max_concurrent_requests=_PREFETCH_CONCURRENCY)
+
+        offset = 0
+        while offset < initial_size:
+            chunk = remote.read(min(_DOWNLOAD_CHUNK_SIZE, initial_size - offset))
+            if not chunk:
+                break
+            local.write(chunk)
+            offset += len(chunk)
+
+        for _ in range(_TAIL_CATCHUP_ROUNDS):
+            remote_size = sftp.stat(remote_path).st_size
+            if remote_size < offset:
+                raise RuntimeError(f"Remote file shrank during download: {remote_path}")
+            if remote_size == offset:
+                return
+
+            remote.seek(offset)
+            while offset < remote_size:
+                chunk = remote.read(min(_DOWNLOAD_CHUNK_SIZE, remote_size - offset))
+                if not chunk:
+                    break
+                local.write(chunk)
+                offset += len(chunk)
+
+
 def _download_snapshot(
     sftp: paramiko.SFTPClient,
     remote_db_path: str,
@@ -409,7 +530,7 @@ def _download_snapshot(
             if _stat_or_none(sftp, remote_path) is None:
                 continue
             temp_path = Path(f"{raw_db_path}{suffix}.download")
-            sftp.get(remote_path, str(temp_path))
+            _download_remote_file(sftp, remote_path, temp_path)
             downloaded[suffix] = temp_path
 
         main_file = downloaded.get("")
@@ -463,11 +584,100 @@ def _get_sync_state() -> sqlite3.Row:
     with web_db_session() as conn:
         return conn.execute(
             """
-            SELECT last_remote_mtime, last_raw_id, last_source_fingerprint
+            SELECT last_remote_mtime, last_raw_id, last_raw_source, last_source_fingerprint
             FROM sync_state
             WHERE id = 1
             """
         ).fetchone()
+
+
+def _remote_path_for_export(source_path: str) -> str:
+    container_prefix = "/home/container/"
+    if source_path.startswith(container_prefix):
+        return f"/{source_path[len(container_prefix) :]}"
+    return settings.remote_db_path
+
+
+def _run_incremental_export(
+    sftp: paramiko.SFTPClient,
+    state: sqlite3.Row,
+    last_raw_id: int,
+) -> dict | None:
+    if not settings.export_enabled:
+        return None
+
+    ensure_export_plugin(sftp)
+    worker_status = export_plugin_status(sftp)
+    if worker_status is None:
+        logger.warning(
+            "Incremental export worker is not ready. The plugin is installed, but the "
+            "bot must be restarted once to load it."
+        )
+        return None
+
+    last_raw_source = str(state["last_raw_source"] or "")
+    worker_source = str(worker_status.get("source_key") or "")
+    request_cursor = last_raw_id if worker_source and worker_source == last_raw_source else 0
+
+    request_id = request_export(sftp, request_cursor)
+    local_export = settings.raw_db_path.with_name(f"wa_export_{request_id}.db")
+
+    try:
+        result = wait_for_export(sftp, request_id, local_export)
+        source_changed = bool(result.source_key and result.source_key != last_raw_source)
+        cursor_reset = source_changed or result.cursor_reset
+        extract_cursor = 0 if cursor_reset else request_cursor
+        with web_db_session() as conn:
+            added_count, extracted_max_id = extract_new_messages(conn, extract_cursor, local_export)
+            new_max_id = max(extract_cursor, result.max_id, extracted_max_id)
+            remote_mtime = 0.0
+            with suppress(OSError, FileNotFoundError):
+                remote_mtime = float(
+                    sftp.stat(_remote_path_for_export(result.source_path)).st_mtime
+                )
+            source_label = result.source_key or worker_source or "unknown source"
+            sync_status = f"synced ({added_count} new, {source_label})"
+            conn.execute(
+                """
+                UPDATE sync_state
+                SET last_remote_mtime = ?,
+                    last_raw_id = ?,
+                    last_raw_source = ?,
+                    last_sync_mode = 'incremental_export',
+                    last_download_bytes = ?,
+                    last_sync_status = ?,
+                    last_error = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = 1
+                """,
+                (
+                    remote_mtime,
+                    new_max_id,
+                    result.source_key or worker_source,
+                    result.size_bytes,
+                    sync_status,
+                ),
+            )
+
+        logger.info(
+            "Incremental export sync complete: %s new messages, %s bytes downloaded",
+            added_count,
+            result.size_bytes,
+        )
+        return {
+            "status": "synced",
+            "mode": "incremental_export",
+            "source": result.source_key,
+            "source_changed": source_changed,
+            "cursor_reset": result.cursor_reset,
+            "new_messages": added_count,
+            "exported_rows": result.row_count,
+            "download_bytes": result.size_bytes,
+            "last_raw_id": new_max_id,
+        }
+    finally:
+        cleanup_export(sftp, request_id)
+        local_export.unlink(missing_ok=True)
 
 
 def _record_sync_error(message: str) -> None:
@@ -485,6 +695,22 @@ def _record_sync_error(message: str) -> None:
         logger.exception("Could not persist sync error state")
 
 
+def _format_sync_error(exc: Exception) -> str:
+    if isinstance(exc, socket.gaierror):
+        return (
+            f"Cannot resolve SFTP host '{settings.sftp_host}'. "
+            "Use only the hostname, for example node.example.com, not sftp://host:port."
+        )
+    if isinstance(exc, paramiko.AuthenticationException):
+        return f"SFTP authentication failed for user '{settings.sftp_user}'."
+    if isinstance(exc, FileNotFoundError):
+        return f"Remote database not found at '{settings.remote_db_path}'."
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return f"Timed out connecting to {settings.sftp_host}:{settings.sftp_port}."
+    message = str(exc).strip()
+    return message or exc.__class__.__name__
+
+
 def run_sync_job(force: bool = False) -> dict:
     if not _SYNC_LOCK.acquire(blocking=False):
         return {"status": "busy", "reason": "A sync is already running"}
@@ -496,6 +722,17 @@ def run_sync_job(force: bool = False) -> dict:
         last_raw_id = int(state["last_raw_id"] or 0)
 
         client, sftp = _open_sftp()
+
+        try:
+            export_result = _run_incremental_export(sftp, state, last_raw_id)
+        except RemoteExportError as exc:
+            if not settings.export_fallback_full_snapshot:
+                raise
+            logger.warning("Incremental export failed; falling back to a full snapshot: %s", exc)
+        else:
+            if export_result is not None:
+                return export_result
+
         remote_stat = sftp.stat(settings.remote_db_path)
         fingerprint = _snapshot_fingerprint(sftp, settings.remote_db_path)
 
@@ -507,15 +744,25 @@ def run_sync_job(force: bool = False) -> dict:
             return {"status": "skipped", "reason": "No remote changes"}
 
         _download_snapshot(sftp, settings.remote_db_path, settings.raw_db_path)
+        recovered = _prepare_snapshot(settings.raw_db_path)
+        remote_stat = sftp.stat(settings.remote_db_path)
+        fingerprint = _snapshot_fingerprint(sftp, settings.remote_db_path)
 
         with web_db_session() as conn:
-            added_count, new_max_id = extract_new_messages(conn, last_raw_id)
+            extract_cursor = max(0, last_raw_id - _CURSOR_OVERLAP)
+            added_count, extracted_max_id = extract_new_messages(conn, extract_cursor)
+            new_max_id = max(last_raw_id, extracted_max_id)
+            status = f"synced ({added_count} new"
+            status += ", recovered snapshot)" if recovered else ")"
             conn.execute(
                 """
                 UPDATE sync_state
                 SET last_remote_mtime = ?,
                     last_raw_id = ?,
+                    last_raw_source = 'full_snapshot',
                     last_source_fingerprint = ?,
+                    last_sync_mode = 'full_snapshot',
+                    last_download_bytes = ?,
                     last_sync_status = ?,
                     last_error = NULL,
                     updated_at = CURRENT_TIMESTAMP
@@ -525,7 +772,8 @@ def run_sync_job(force: bool = False) -> dict:
                     getattr(remote_stat, "st_mtime", 0),
                     new_max_id,
                     fingerprint,
-                    f"synced ({added_count} new)",
+                    settings.raw_db_path.stat().st_size,
+                    status,
                 ),
             )
 
@@ -536,8 +784,10 @@ def run_sync_job(force: bool = False) -> dict:
             "last_raw_id": new_max_id,
         }
     except Exception as exc:
-        logger.exception("SFTP sync failed")
-        _record_sync_error(str(exc))
+        error = _format_sync_error(exc)
+        logger.error("SFTP sync failed: %s", error)
+        logger.debug("SFTP sync failure details", exc_info=True)
+        _record_sync_error(error)
         raise
     finally:
         if client is not None:
