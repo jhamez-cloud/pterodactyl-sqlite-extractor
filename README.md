@@ -1,8 +1,8 @@
 # Pterodactyl SQLite Extractor Backend
 
-FastAPI service that periodically copies a WhatsApp Baileys SQLite database from a
-Pterodactyl VPS over SFTP, extracts individual conversations, and serves them as a light
-read-only JSON API for the chat dashboard.
+FastAPI service that periodically extracts new WhatsApp Baileys messages from a Pterodactyl
+VPS over SFTP, normalizes individual conversations, and serves them as a light read-only JSON
+API for the chat dashboard.
 
 Group chats, broadcasts, statuses, and newsletter threads are intentionally excluded. The
 local `web_chats.db` contains only the normalized chat/message fields needed by the frontend.
@@ -10,10 +10,14 @@ local `web_chats.db` contains only the normalized chat/message fields needed by 
 ## How it works
 
 1. APScheduler wakes the sync worker every `SYNC_INTERVAL_SECONDS`.
-2. The worker compares a fingerprint of the remote `.db`, `-wal`, and `-shm` files.
-3. Changed snapshots are downloaded to `data/raw_bot.db` and swapped into place.
-4. New rows (`id > last_raw_id`) are parsed and upserted into `data/web_chats.db`.
+2. The worker uploads a small export plugin once and writes a request file through SFTP.
+3. The plugin on the bot exports only `messages.id > last_raw_id` to a tiny SQLite file.
+4. The backend downloads that file, parses new rows, and upserts them into `data/web_chats.db`.
 5. FastAPI serves chats and messages from the slim local database.
+
+The normal sync path downloads a few kilobytes instead of the full 100 MB+ `messages.db`.
+If the export worker is unavailable, the backend falls back to the original full-snapshot
+path unless `EXPORT_FALLBACK_FULL_SNAPSHOT=false`.
 
 The SSH connection uses password authentication from `.env`. Set
 `SFTP_KNOWN_HOSTS_PATH` to enable strict host-key verification.
@@ -24,9 +28,21 @@ The SSH connection uses password authentication from `.env`. Set
 cp .env.example .env
 # Fill in the Pterodactyl SFTP values in .env
 
+# Debian/Ubuntu: required for repairing snapshots captured during writes
+sudo apt install sqlite3
+
 uv sync
 uv run uvicorn app.main:app --reload --workers 1
 ```
+
+Install the incremental export worker once (the bot must restart to load a new plugin):
+
+```bash
+uv run python -m app.install_export_plugin --restart
+```
+
+The backend also uploads the plugin automatically when it changes. A restart is only needed
+to load a new plugin version; normal syncs use SFTP request files and do not restart anything.
 
 The API is available at `http://localhost:8000`, with interactive docs at
 `http://localhost:8000/docs`.
@@ -43,20 +59,35 @@ uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `SFTP_HOST` | required | Pterodactyl node hostname |
+| `SFTP_HOST` | required | Pterodactyl node hostname only; no `sftp://` scheme or port |
 | `SFTP_PORT` | `2022` | SFTP port |
 | `SFTP_USER` | required | Pterodactyl SFTP username |
 | `SFTP_PASS` | required | Pterodactyl SFTP password |
-| `REMOTE_DB_PATH` | `/database.db` | Remote SQLite path |
+| `REMOTE_DB_PATH` | `/database.db` | Legacy full-snapshot fallback path (the incremental worker auto-detects `msgstore.db` / `messages.db`) |
 | `SFTP_KNOWN_HOSTS_PATH` | unset | Optional known_hosts file for strict verification |
 | `SFTP_TIMEOUT_SECONDS` | `30` | SSH connect/auth timeout |
+| `PTERO_PANEL_URL` | unset | Pterodactyl panel URL used for the one-time restart helper |
+| `PTERO_CLIENT_KEY` | unset | Pterodactyl Client API key; keep it in `.env` only |
+| `PTERO_SERVER_IDENTIFIER` | unset | Server identifier, for example `21d1e40e` |
+| `PTERO_TIMEOUT_SECONDS` | `20` | Pterodactyl API timeout |
 | `RAW_DB_PATH` | `./data/raw_bot.db` | Downloaded source snapshot |
 | `WEB_DB_PATH` | `./data/web_chats.db` | Normalized frontend database |
 | `SYNC_INTERVAL_SECONDS` | `60` | Scheduler interval |
 | `SYNC_ON_STARTUP` | `false` | Trigger a sync immediately when the API starts |
+| `EXPORT_ENABLED` | `true` | Prefer the incremental export worker |
+| `EXPORT_PLUGIN_DIR` | `/levanter/plugins` | Remote bot plugin directory |
+| `EXPORT_TEMP_DIR` | `/levanter/temp` | Remote request/output directory |
+| `EXPORT_TIMEOUT_SECONDS` | `45` | How long to wait for one export |
+| `EXPORT_POLL_SECONDS` | `0.75` | SFTP polling interval while an export runs |
+| `EXPORT_PLUGIN_STALE_SECONDS` | `120` | Heartbeat age before the worker is considered offline |
+| `EXPORT_FALLBACK_FULL_SNAPSHOT` | `true` | Fall back to the full `.db` download if export fails |
 | `CORS_ORIGINS` | `["http://localhost:3000"]` | JSON array of allowed frontend origins |
 
 `CORS_ORIGINS` must be valid JSON when set through the environment.
+
+For a Pterodactyl file-editor URL ending in `#/levanter/messages.db`, use
+`REMOTE_DB_PATH=/levanter/messages.db`. The path is relative to the SFTP user's server root, not
+the panel's `/server/<uuid>/files/edit` URL.
 
 ## API
 
@@ -71,8 +102,24 @@ uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 
 ## Sync behavior notes
 
+- **Incremental export is the default.** The plugin queries only rows above the stored
+  cursor and writes a compact SQLite file with an `export_meta` table. This avoids
+  re-downloading the full 135 MB database for every check.
+- **Both Baileys message-store layouts are supported.** The worker prefers the live
+  `msgstore.db` (protobuf `raw` column) and falls back to the legacy `messages.db` JSON
+  layout. It decodes protobuf payloads with the bot's installed `baileys` package, so the
+  Python extractor still receives the same normalized JSON shape.
+- **Source switches reset the cursor once.** If the bot moves from `messages.db` to
+  `msgstore.db`, the backend starts that new source at row ID `0`; existing rows in
+  `web_chats.db` are kept and the new messages are appended.
 - WAL files are included in change detection, so writes that have not yet been checkpointed
   into the main `.db` still trigger a sync.
+- The WhatsApp bot keeps writing while the snapshot downloads. The downloader appends any
+  tail growth that happens during transfer, then runs `PRAGMA quick_check`. If the copy is
+  torn, it automatically rebuilds a consistent database with the `sqlite3 .recover` command
+  before extraction. Install the `sqlite3` CLI for this recovery step.
+- Extractions overlap the last 500 raw row IDs so a message written at the download boundary
+  is picked up on the next sync instead of being skipped.
 - Downloads and file replacement are protected by a process-local lock. Do not run multiple
   Uvicorn workers against the same data volume.
 - Message timestamps are normalized to UTC ISO-8601 strings for reliable ordering.
@@ -82,6 +129,8 @@ uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
   timestamp but preserve the chosen name.
 - The extractor only advances its cursor after parsing a snapshot. If extraction fails, the
   next scheduled sync retries from the same cursor.
+- If the bot has not loaded the export plugin yet, the API status shows a full-snapshot sync.
+  Run `uv run python -m app.install_export_plugin --restart` once to activate incremental mode.
 
 ## Tests
 
