@@ -89,6 +89,10 @@ def _is_phone_jid(jid: str) -> bool:
     return jid.endswith("@s.whatsapp.net") or jid.endswith("@c.us")
 
 
+def _is_lid_jid(jid: str) -> bool:
+    return jid.endswith("@lid")
+
+
 def _unwrap_message(message: dict[str, Any]) -> dict[str, Any]:
     current = message
     for _ in range(5):
@@ -174,7 +178,11 @@ def _extract_content(message: dict[str, Any]) -> tuple[str, str] | None:
     return None
 
 
-def parse_baileys_payload(raw_json: str | bytes, fallback_mid: str | None = None) -> dict | None:
+def parse_baileys_payload(
+    raw_json: str | bytes,
+    fallback_mid: str | None = None,
+    contact_aliases: dict[str, str] | None = None,
+) -> dict | None:
     if isinstance(raw_json, bytes):
         try:
             raw_json = raw_json.decode("utf-8")
@@ -203,6 +211,10 @@ def parse_baileys_payload(raw_json: str | bytes, fallback_mid: str | None = None
     canonical_jid = alt_jid if _is_phone_jid(alt_jid) else remote_jid
     if not _is_phone_jid(canonical_jid) and _is_phone_jid(remote_jid):
         canonical_jid = remote_jid
+    if not _is_phone_jid(canonical_jid) and contact_aliases:
+        mapped_jid = contact_aliases.get(canonical_jid)
+        if mapped_jid and _is_phone_jid(mapped_jid):
+            canonical_jid = mapped_jid
 
     phone_number = canonical_jid.split("@", 1)[0]
     from_me = 1 if key.get("fromMe") else 0
@@ -357,12 +369,143 @@ def _prepare_snapshot(path: Path) -> bool:
     return True
 
 
+def _load_contact_aliases(path: Path) -> dict[str, str]:
+    uri = f"file:{_quote_sqlite_path(path)}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=30)
+    try:
+        table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'contact_aliases'"
+        ).fetchone()
+        if table is None:
+            return {}
+        rows = conn.execute("SELECT lid_jid, phone_jid FROM contact_aliases").fetchall()
+    finally:
+        conn.close()
+
+    aliases: dict[str, str] = {}
+    for lid, phone in rows:
+        lid_jid = _normalize_jid(lid)
+        phone_jid = _normalize_jid(phone)
+        if _is_lid_jid(lid_jid) and _is_phone_jid(phone_jid):
+            aliases[lid_jid] = phone_jid
+    return aliases
+
+
+def _merged_display_name(lid_chat: sqlite3.Row, phone_chat: sqlite3.Row, phone_number: str) -> str:
+    candidates = (lid_chat, phone_chat)
+    renamed = [row for row in candidates if int(row["is_renamed"] or 0) == 1]
+    if renamed:
+        renamed.sort(key=lambda row: str(row["last_timestamp"] or ""), reverse=True)
+        return str(renamed[0]["display_name"] or phone_number)
+
+    def _score(row: sqlite3.Row) -> tuple[bool, str]:
+        name = str(row["display_name"] or "").strip()
+        informative = (
+            bool(name)
+            and name != str(row["phone_number"] or "")
+            and name != phone_number
+            and not name.isdigit()
+        )
+        return informative, str(row["last_timestamp"] or "")
+
+    best = max(candidates, key=_score)
+    best_name = str(best["display_name"] or "").strip()
+    if not best_name or best_name.isdigit() or best_name == str(best["phone_number"] or ""):
+        return phone_number
+    return best_name
+
+
+def _merge_aliased_chats(web_db: sqlite3.Connection, aliases: dict[str, str]) -> int:
+    lid_chats = {
+        row["jid"]: row
+        for row in web_db.execute(
+            """
+            SELECT jid, display_name, phone_number, last_message, last_timestamp, is_renamed
+            FROM chats
+            WHERE jid LIKE '%@lid'
+            """
+        ).fetchall()
+    }
+    if not lid_chats:
+        return 0
+
+    merged = 0
+    for lid_jid, phone_jid in aliases.items():
+        if lid_jid == phone_jid or not _is_lid_jid(lid_jid) or not _is_phone_jid(phone_jid):
+            continue
+
+        lid_chat = lid_chats.get(lid_jid)
+        if lid_chat is None:
+            continue
+
+        phone_chat = web_db.execute(
+            """
+            SELECT jid, display_name, phone_number, last_message, last_timestamp, is_renamed
+            FROM chats
+            WHERE jid = ?
+            """,
+            (phone_jid,),
+        ).fetchone()
+        phone_number = phone_jid.split("@", 1)[0]
+
+        if phone_chat is None:
+            web_db.execute(
+                """
+                INSERT INTO chats
+                    (jid, display_name, phone_number, last_message, last_timestamp, is_renamed)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    phone_jid,
+                    lid_chat["display_name"],
+                    phone_number,
+                    lid_chat["last_message"],
+                    lid_chat["last_timestamp"],
+                    int(lid_chat["is_renamed"] or 0),
+                ),
+            )
+        else:
+            display_name = _merged_display_name(lid_chat, phone_chat, phone_number)
+            is_renamed = 1 if (lid_chat["is_renamed"] or phone_chat["is_renamed"]) else 0
+            use_lid_latest = str(lid_chat["last_timestamp"] or "") > str(
+                phone_chat["last_timestamp"] or ""
+            )
+            last_message = (
+                lid_chat["last_message"] if use_lid_latest else phone_chat["last_message"]
+            )
+            last_timestamp = (
+                lid_chat["last_timestamp"] if use_lid_latest else phone_chat["last_timestamp"]
+            )
+            web_db.execute(
+                """
+                UPDATE chats
+                SET display_name = ?, phone_number = ?, last_message = ?,
+                    last_timestamp = ?, is_renamed = ?
+                WHERE jid = ?
+                """,
+                (display_name, phone_number, last_message, last_timestamp, is_renamed, phone_jid),
+            )
+
+        web_db.execute(
+            "UPDATE messages SET chat_jid = ? WHERE chat_jid = ?",
+            (phone_jid, lid_jid),
+        )
+        web_db.execute("DELETE FROM chats WHERE jid = ?", (lid_jid,))
+        merged += 1
+
+    return merged
+
+
 def extract_new_messages(
     web_db: sqlite3.Connection,
     last_raw_id: int,
     raw_db_path: Path | None = None,
 ) -> tuple[int, int]:
     source_path = raw_db_path or settings.raw_db_path
+    contact_aliases = _load_contact_aliases(source_path)
+    if contact_aliases:
+        _merge_aliased_chats(web_db, contact_aliases)
+
     raw_uri = f"file:{_quote_sqlite_path(source_path)}?mode=ro"
     raw_conn = sqlite3.connect(raw_uri, uri=True, timeout=30)
     raw_conn.row_factory = sqlite3.Row
@@ -387,7 +530,11 @@ def extract_new_messages(
             if int(row["delete"] or 0) != 0:
                 continue
 
-            parsed = parse_baileys_payload(row["m"], fallback_mid=row["mid"])
+            parsed = parse_baileys_payload(
+                row["m"],
+                fallback_mid=row["mid"],
+                contact_aliases=contact_aliases,
+            )
             if parsed is None:
                 continue
 
@@ -584,7 +731,8 @@ def _get_sync_state() -> sqlite3.Row:
     with web_db_session() as conn:
         return conn.execute(
             """
-            SELECT last_remote_mtime, last_raw_id, last_raw_source, last_source_fingerprint
+            SELECT last_remote_mtime, last_raw_id, last_raw_source, last_tracked_session,
+                   last_source_fingerprint
             FROM sync_state
             WHERE id = 1
             """
@@ -615,17 +763,29 @@ def _run_incremental_export(
         )
         return None
 
+    tracked_session = (settings.track_session or "").strip()
+    last_tracked_session = str(state["last_tracked_session"] or "")
+    session_changed = tracked_session != last_tracked_session
     last_raw_source = str(state["last_raw_source"] or "")
     worker_source = str(worker_status.get("source_key") or "")
-    request_cursor = last_raw_id if worker_source and worker_source == last_raw_source else 0
+    request_cursor = (
+        last_raw_id
+        if worker_source and worker_source == last_raw_source and not session_changed
+        else 0
+    )
 
-    request_id = request_export(sftp, request_cursor)
+    request_id = request_export(sftp, request_cursor, session=tracked_session or None)
     local_export = settings.raw_db_path.with_name(f"wa_export_{request_id}.db")
 
     try:
         result = wait_for_export(sftp, request_id, local_export)
+        if tracked_session and result.session_filter != tracked_session:
+            raise RemoteExportError(
+                "Remote export did not honor the session filter "
+                f"(expected '{tracked_session}', got '{result.session_filter or 'all'}')"
+            )
         source_changed = bool(result.source_key and result.source_key != last_raw_source)
-        cursor_reset = source_changed or result.cursor_reset
+        cursor_reset = source_changed or result.cursor_reset or session_changed
         extract_cursor = 0 if cursor_reset else request_cursor
         with web_db_session() as conn:
             added_count, extracted_max_id = extract_new_messages(conn, extract_cursor, local_export)
@@ -643,6 +803,7 @@ def _run_incremental_export(
                 SET last_remote_mtime = ?,
                     last_raw_id = ?,
                     last_raw_source = ?,
+                    last_tracked_session = ?,
                     last_sync_mode = 'incremental_export',
                     last_download_bytes = ?,
                     last_sync_status = ?,
@@ -654,6 +815,7 @@ def _run_incremental_export(
                     remote_mtime,
                     new_max_id,
                     result.source_key or worker_source,
+                    tracked_session,
                     result.size_bytes,
                     sync_status,
                 ),
@@ -670,6 +832,8 @@ def _run_incremental_export(
             "source": result.source_key,
             "source_changed": source_changed,
             "cursor_reset": result.cursor_reset,
+            "session_changed": session_changed,
+            "tracked_session": tracked_session,
             "new_messages": added_count,
             "exported_rows": result.row_count,
             "download_bytes": result.size_bytes,
@@ -720,18 +884,30 @@ def run_sync_job(force: bool = False) -> dict:
         init_web_db()
         state = _get_sync_state()
         last_raw_id = int(state["last_raw_id"] or 0)
+        tracked_session = (settings.track_session or "").strip()
+
+        if tracked_session and not settings.export_enabled:
+            raise RuntimeError(
+                "Session tracking requires EXPORT_ENABLED=true so the incremental "
+                "export worker can filter sessions."
+            )
 
         client, sftp = _open_sftp()
 
         try:
             export_result = _run_incremental_export(sftp, state, last_raw_id)
         except RemoteExportError as exc:
-            if not settings.export_fallback_full_snapshot:
+            if tracked_session or not settings.export_fallback_full_snapshot:
                 raise
             logger.warning("Incremental export failed; falling back to a full snapshot: %s", exc)
         else:
             if export_result is not None:
                 return export_result
+            if tracked_session:
+                raise RuntimeError(
+                    "Session tracking requires the incremental export worker. "
+                    "Install the export plugin and restart the bot once."
+                )
 
         remote_stat = sftp.stat(settings.remote_db_path)
         fingerprint = _snapshot_fingerprint(sftp, settings.remote_db_path)
@@ -760,6 +936,7 @@ def run_sync_job(force: bool = False) -> dict:
                 SET last_remote_mtime = ?,
                     last_raw_id = ?,
                     last_raw_source = 'full_snapshot',
+                    last_tracked_session = '',
                     last_source_fingerprint = ?,
                     last_sync_mode = 'full_snapshot',
                     last_download_bytes = ?,
