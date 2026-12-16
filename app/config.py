@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -42,6 +43,7 @@ class Settings(BaseSettings):
     export_poll_seconds: float = Field(default=0.75, ge=0.1, le=5)
     export_plugin_stale_seconds: int = Field(default=120, ge=10)
     export_fallback_full_snapshot: bool = True
+    track_session: str = "1"
 
     @field_validator("sftp_host", mode="before")
     @classmethod
@@ -97,6 +99,22 @@ class Settings(BaseSettings):
             return raw
         raw = "/" + raw.lstrip("/")
         return raw.rstrip("/") or "/"
+
+    @field_validator("track_session", mode="before")
+    @classmethod
+    def normalize_track_session(cls, value: object) -> object:
+        if value is None:
+            return ""
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return str(int(value))
+        if not isinstance(value, str):
+            return value
+        raw = value.strip()
+        if raw and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw):
+            raise ValueError("TRACK_SESSION must be a session index or identifier")
+        return raw
 
     @field_validator("raw_db_path", "web_db_path", "sftp_known_hosts_path", mode="after")
     @classmethod
