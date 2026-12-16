@@ -1,7 +1,11 @@
 import json
 import sqlite3
 import time
+from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
+from pydantic import ValidationError
 
 from app.config import Settings
 from app.database import init_web_db, web_db_session
@@ -10,6 +14,7 @@ from app.remote_export import (
     _read_export_meta,
     export_plugin_status,
     output_filename,
+    request_export,
 )
 from app.sftp_sync import _remote_path_for_export, extract_new_messages
 
@@ -147,3 +152,60 @@ def test_ptero_and_export_settings_normalize():
     assert settings.ptero_panel_url == "https://panel.example.com"
     assert settings.export_plugin_dir == "/levanter/plugins"
     assert settings.export_temp_dir == "/levanter/temp"
+
+
+def test_track_session_setting_normalizes_and_validates():
+    assert Settings(_env_file=None).track_session == "1"
+    assert Settings(_env_file=None, track_session="  1  ").track_session == "1"
+    assert Settings(_env_file=None, track_session="").track_session == ""
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, track_session="bad session!")
+
+
+class _WriteFile:
+    def __init__(self, files, path):
+        self.files = files
+        self.path = path
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return None
+
+    def write(self, data):
+        self.files[self.path] = data
+
+
+class _WriteSFTP:
+    def __init__(self):
+        self.files = {}
+
+    def remove(self, path):
+        self.files.pop(path, None)
+
+    def rename(self, source, destination):
+        self.files[destination] = self.files.pop(source)
+
+    def open(self, path, mode):
+        return _WriteFile(self.files, path)
+
+
+def test_request_export_includes_optional_session_filter():
+    sftp = _WriteSFTP()
+    request_id = request_export(sftp, 42, session="1")
+    request = json.loads(sftp.files["/levanter/temp/wa_export_request.json"])
+
+    assert request["request_id"] == request_id
+    assert request["cursor"] == 42
+    assert request["session"] == "1"
+
+    sftp = _WriteSFTP()
+    request_export(sftp, 0)
+    request = json.loads(sftp.files["/levanter/temp/wa_export_request.json"])
+    assert "session" not in request
+
+
+def test_js_plugin_version_matches_python_constant():
+    plugin = Path(__file__).resolve().parent.parent / "app" / "remote" / "zz-wa-export.js"
+    assert f"const PLUGIN_VERSION = {EXPORT_PLUGIN_VERSION}\n" in plugin.read_text()
