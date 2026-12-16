@@ -157,3 +157,173 @@ def test_group_filter_fingerprint_is_stable(tmp_path):
 
     assert first == second
     assert '"size":42' in first
+
+
+def _add_alias(conn, lid_jid, phone_jid):
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS contact_aliases "
+        "(lid_jid TEXT PRIMARY KEY, phone_jid TEXT NOT NULL)"
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO contact_aliases (lid_jid, phone_jid) VALUES (?, ?)",
+        (lid_jid, phone_jid),
+    )
+
+
+def test_lid_alias_combines_received_and_sent_messages_into_one_chat(tmp_path):
+    raw_path = tmp_path / "raw_bot.db"
+    web_path = tmp_path / "web_chats.db"
+
+    raw = _create_raw_db(raw_path)
+    _add_alias(raw, "104685566439636@lid", "233552274948@s.whatsapp.net")
+    _insert(raw, "from-him", "104685566439636@lid", "Hey there")
+    _insert(
+        raw,
+        "from-me",
+        "104685566439636@lid",
+        "Reply from me",
+        from_me=True,
+        alt_jid="233552274948@s.whatsapp.net",
+    )
+    raw.commit()
+
+    init_web_db(web_path)
+    with web_db_session(web_path) as web:
+        added, _ = extract_new_messages(web, 0, raw_path)
+        chats = web.execute(
+            "SELECT jid, display_name, phone_number FROM chats ORDER BY jid"
+        ).fetchall()
+        messages = web.execute(
+            "SELECT id, chat_jid, from_me FROM messages ORDER BY id"
+        ).fetchall()
+
+    assert added == 2
+    assert [dict(row) for row in chats] == [
+        {
+            "jid": "233552274948@s.whatsapp.net",
+            "display_name": "Alice",
+            "phone_number": "233552274948",
+        }
+    ]
+    assert {row["chat_jid"] for row in messages} == {"233552274948@s.whatsapp.net"}
+    assert {row["from_me"] for row in messages} == {0, 1}
+
+
+def test_alias_merge_combines_existing_split_chats_and_preserves_rename(tmp_path):
+    raw_path = tmp_path / "raw_bot.db"
+    web_path = tmp_path / "web_chats.db"
+
+    init_web_db(web_path)
+    with web_db_session(web_path) as web:
+        web.execute(
+            "INSERT INTO chats (jid, display_name, phone_number, last_message, "
+            "last_timestamp, is_renamed) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "104685566439636@lid",
+                "Wisdom_Eli",
+                "104685566439636",
+                "From him",
+                "2026-12-14T00:27:17.000Z",
+                0,
+            ),
+        )
+        web.execute(
+            "INSERT INTO chats (jid, display_name, phone_number, last_message, "
+            "last_timestamp, is_renamed) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "233552274948@s.whatsapp.net",
+                "Bestie",
+                "233552274948",
+                "From me",
+                "2026-12-14T11:58:51.000Z",
+                1,
+            ),
+        )
+        web.execute(
+            "INSERT INTO messages (id, chat_jid, from_me, content, msg_type, timestamp) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("old-lid", "104685566439636@lid", 0, "From him", "text", "2026-12-14T00:27:17.000Z"),
+        )
+        web.execute(
+            "INSERT INTO messages (id, chat_jid, from_me, content, msg_type, timestamp) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "old-phone",
+                "233552274948@s.whatsapp.net",
+                1,
+                "From me",
+                "text",
+                "2026-12-14T11:58:51.000Z",
+            ),
+        )
+
+    raw = _create_raw_db(raw_path)
+    _add_alias(raw, "104685566439636@lid", "233552274948@s.whatsapp.net")
+    _insert(
+        raw,
+        "new-from-him",
+        "104685566439636@lid",
+        "New message",
+        created_at="2026-12-15 09:00:00 +00:00",
+    )
+    raw.commit()
+
+    with web_db_session(web_path) as web:
+        _, _ = extract_new_messages(web, 0, raw_path)
+        chats = web.execute(
+            "SELECT jid, display_name, phone_number, last_message, last_timestamp, "
+            "is_renamed FROM chats"
+        ).fetchall()
+        messages = web.execute(
+            "SELECT id, chat_jid FROM messages ORDER BY id"
+        ).fetchall()
+
+    assert len(chats) == 1
+    chat = dict(chats[0])
+    assert chat["jid"] == "233552274948@s.whatsapp.net"
+    assert chat["display_name"] == "Bestie"
+    assert chat["phone_number"] == "233552274948"
+    assert chat["is_renamed"] == 1
+    assert chat["last_message"] == "New message"
+    assert chat["last_timestamp"] == "2026-12-15T09:00:00.000Z"
+    assert {row["chat_jid"] for row in messages} == {"233552274948@s.whatsapp.net"}
+    assert {row["id"] for row in messages} == {"old-lid", "old-phone", "new-from-him"}
+
+
+def test_alias_renames_lid_only_chat_to_phone_jid(tmp_path):
+    raw_path = tmp_path / "raw_bot.db"
+    web_path = tmp_path / "web_chats.db"
+
+    init_web_db(web_path)
+    with web_db_session(web_path) as web:
+        web.execute(
+            "INSERT INTO chats (jid, display_name, phone_number, last_message, "
+            "last_timestamp, is_renamed) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "104685566439636@lid",
+                "Wisdom_Eli",
+                "104685566439636",
+                "Old",
+                "2026-12-14T00:27:17.000Z",
+                0,
+            ),
+        )
+        web.execute(
+            "INSERT INTO messages (id, chat_jid, from_me, content, msg_type, timestamp) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("old-lid", "104685566439636@lid", 0, "Old", "text", "2026-12-14T00:27:17.000Z"),
+        )
+
+    raw = _create_raw_db(raw_path)
+    _add_alias(raw, "104685566439636@lid", "233552274948@s.whatsapp.net")
+    raw.commit()
+
+    with web_db_session(web_path) as web:
+        extract_new_messages(web, 0, raw_path)
+        chat = web.execute("SELECT * FROM chats").fetchone()
+        message = web.execute("SELECT chat_jid FROM messages WHERE id = 'old-lid'").fetchone()
+
+    assert chat["jid"] == "233552274948@s.whatsapp.net"
+    assert chat["phone_number"] == "233552274948"
+    assert chat["display_name"] == "Wisdom_Eli"
+    assert message["chat_jid"] == "233552274948@s.whatsapp.net"
