@@ -18,7 +18,7 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
-EXPORT_PLUGIN_VERSION = 4
+EXPORT_PLUGIN_VERSION = 5
 EXPORT_PLUGIN_FILENAME = "zz-wa-export.js"
 REQUEST_FILENAME = "wa_export_request.json"
 STATUS_FILENAME = "wa_export_worker.json"
@@ -47,6 +47,8 @@ class ExportResult:
     row_count: int
     size_bytes: int
     created_at: str
+    session_filter: str = ""
+    alias_count: int = 0
 
 
 def _remote_path(directory: str, filename: str) -> str:
@@ -155,20 +157,23 @@ def export_plugin_status(sftp: paramiko.SFTPClient) -> dict | None:
     return status
 
 
-def request_export(sftp: paramiko.SFTPClient, cursor: int) -> str:
+def request_export(
+    sftp: paramiko.SFTPClient,
+    cursor: int,
+    session: str | None = None,
+) -> str:
     request_id = uuid4().hex
     _safe_remove(sftp, error_path())
-    write_remote_json(
-        sftp,
-        request_path(),
-        {
-            "format": 1,
-            "request_id": request_id,
-            "cursor": max(0, int(cursor)),
-            "output": output_filename(request_id),
-            "created_at": datetime.now(UTC).isoformat(timespec="milliseconds"),
-        },
-    )
+    payload = {
+        "format": 1,
+        "request_id": request_id,
+        "cursor": max(0, int(cursor)),
+        "output": output_filename(request_id),
+        "created_at": datetime.now(UTC).isoformat(timespec="milliseconds"),
+    }
+    if session:
+        payload["session"] = session
+    write_remote_json(sftp, request_path(), payload)
     return request_id
 
 
@@ -236,6 +241,8 @@ def wait_for_export(
                     row_count=int(meta.get("row_count", 0)),
                     size_bytes=int(getattr(stat, "st_size", 0)),
                     created_at=meta.get("created_at", ""),
+                    session_filter=meta.get("session_filter", ""),
+                    alias_count=int(meta.get("alias_count", 0) or 0),
                 )
 
             time.sleep(poll)
