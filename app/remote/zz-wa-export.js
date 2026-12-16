@@ -9,7 +9,7 @@ const fs = require('fs')
 const path = require('path')
 const sqlite3 = require('sqlite3')
 
-const PLUGIN_VERSION = 4
+const PLUGIN_VERSION = 5
 const ROOT = path.resolve(__dirname, '..')
 const TEMP_DIR = path.join(ROOT, 'temp')
 const REQUEST_FILE = path.join(TEMP_DIR, 'wa_export_request.json')
@@ -59,6 +59,78 @@ function getBaileysProto() {
       })
   }
   return baileysProtoPromise
+}
+
+function normalizeJid(value) {
+  if (typeof value !== 'string') return ''
+  const raw = value.trim()
+  if (!raw || !raw.includes('@')) return ''
+  const [local, server] = raw.split('@')
+  return `${local.split(':')[0]}@${server.toLowerCase()}`
+}
+
+function isLidJid(jid) {
+  return jid.endsWith('@lid')
+}
+
+function isPhoneJid(jid) {
+  return jid.endsWith('@s.whatsapp.net') || jid.endsWith('@c.us')
+}
+
+function addAliasPair(aliases, left, right) {
+  const first = normalizeJid(left)
+  const second = normalizeJid(right)
+  let lid = ''
+  let phone = ''
+  if (isLidJid(first) && isPhoneJid(second)) {
+    lid = first
+    phone = second
+  } else if (isLidJid(second) && isPhoneJid(first)) {
+    lid = second
+    phone = first
+  }
+  if (lid && phone && !aliases.has(lid)) {
+    aliases.set(lid, phone)
+  }
+}
+
+async function buildContactAliases(database) {
+  const rows = await all(
+    database,
+    'SELECT key FROM src.messages ' +
+      "WHERE key IS NOT NULL AND key LIKE '%@lid%' " +
+      "AND (key LIKE '%@s.whatsapp.net%' OR key LIKE '%@c.us%') " +
+      'ORDER BY id'
+  )
+  const aliases = new Map()
+  for (const row of rows) {
+    let key
+    try {
+      key = JSON.parse(row.key || '{}')
+    } catch (_) {
+      continue
+    }
+    if (!key || typeof key !== 'object') continue
+    addAliasPair(aliases, key.remoteJid, key.remoteJidAlt)
+    addAliasPair(aliases, key.participant, key.participantAlt)
+  }
+  return aliases
+}
+
+async function writeContactAliases(database, aliases) {
+  await run(
+    database,
+    'CREATE TABLE contact_aliases (lid_jid TEXT PRIMARY KEY, phone_jid TEXT NOT NULL)'
+  )
+  if (!aliases.size) return
+  await run(database, 'BEGIN')
+  for (const [lid, phone] of aliases) {
+    await run(database, 'INSERT INTO contact_aliases (lid_jid, phone_jid) VALUES (?, ?)', [
+      lid,
+      phone,
+    ])
+  }
+  await run(database, 'COMMIT')
 }
 
 if (!globalThis.__levanterWaExporter) {
@@ -188,11 +260,23 @@ function normalizeRequest(request) {
     throw new Error('Invalid output filename')
   }
 
+  let session = null
+  if (request.session !== undefined && request.session !== null) {
+    const rawSession = String(request.session).trim()
+    if (rawSession) {
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(rawSession)) {
+        throw new Error('Invalid session filter')
+      }
+      session = rawSession
+    }
+  }
+
   return {
     requestId,
     cursor,
     output,
     outputPath: path.join(TEMP_DIR, output),
+    session,
   }
 }
 
@@ -245,13 +329,17 @@ async function poll() {
 }
 
 async function processRequest(request) {
-  const { requestId, cursor, outputPath } = normalizeRequest(request)
+  const { requestId, cursor, outputPath, session } = normalizeRequest(request)
   const temporaryPath = `${outputPath}.tmp`
   const sourcePath = chooseSourceFile()
 
   currentSourcePath = sourcePath
   activeRequest = requestId
-  writeStatus('processing', { cursor, source_key: path.basename(sourcePath) })
+  writeStatus('processing', {
+    cursor,
+    session_filter: session || 'all',
+    source_key: path.basename(sourcePath),
+  })
   safeUnlink(ERROR_FILE)
   safeUnlink(temporaryPath)
   safeUnlink(outputPath)
@@ -269,20 +357,37 @@ async function processRequest(request) {
     const columns = await all(target, 'PRAGMA src.table_info(messages)')
     const columnNames = new Set(columns.map((column) => column.name))
     const msgstoreSchema = columnNames.has('raw') && columnNames.has('chat')
-    const sourceMaxRow = await get(target, 'SELECT MAX(id) AS max_id FROM src.messages')
+    if (session !== null && (!msgstoreSchema || !columnNames.has('session'))) {
+      throw new Error('Session filtering requires the msgstore.db schema with a session column')
+    }
+    const sourceMaxRow =
+      session !== null
+        ? await get(target, 'SELECT MAX(id) AS max_id FROM src.messages WHERE session = ?', [
+            session,
+          ])
+        : await get(target, 'SELECT MAX(id) AS max_id FROM src.messages')
     const sourceMaxId = Number(sourceMaxRow?.max_id || 0)
     const effectiveCursor = cursor > sourceMaxId ? 0 : cursor
     let rowCount = 0
     let maxId = effectiveCursor
+    let aliasCount = 0
 
     if (msgstoreSchema) {
       const proto = await getBaileysProto()
-      const rows = await all(
-        target,
-        'SELECT id, mid, chat, fromMe, ts, key, raw, edits, deleted ' +
-          'FROM src.messages WHERE id > ? ORDER BY id',
-        [effectiveCursor]
-      )
+      const rows =
+        session !== null
+          ? await all(
+              target,
+              'SELECT id, mid, chat, fromMe, ts, key, raw, edits, deleted ' +
+                'FROM src.messages WHERE id > ? AND session = ? ORDER BY id',
+              [effectiveCursor, session]
+            )
+          : await all(
+              target,
+              'SELECT id, mid, chat, fromMe, ts, key, raw, edits, deleted ' +
+                'FROM src.messages WHERE id > ? ORDER BY id',
+              [effectiveCursor]
+            )
       rowCount = rows.length
       maxId = rows.length ? Number(rows[rows.length - 1].id) : effectiveCursor
 
@@ -310,6 +415,10 @@ async function processRequest(request) {
         )
       }
       await run(target, 'COMMIT')
+
+      const aliases = await buildContactAliases(target)
+      await writeContactAliases(target, aliases)
+      aliasCount = aliases.size
     } else if (columnNames.has('m')) {
       const countRow = await get(
         target,
@@ -328,6 +437,10 @@ async function processRequest(request) {
         target,
         `CREATE TABLE messages AS SELECT * FROM src.messages ` +
           `WHERE id > ${effectiveCursor} ORDER BY id`
+      )
+      await run(
+        target,
+        'CREATE TABLE contact_aliases (lid_jid TEXT PRIMARY KEY, phone_jid TEXT NOT NULL)'
       )
     } else {
       throw new Error('Unsupported messages table schema')
@@ -350,6 +463,8 @@ async function processRequest(request) {
       source_path: sourcePath,
       source_key: path.basename(sourcePath),
       source_schema: msgstoreSchema ? 'msgstore' : 'messages',
+      session_filter: session || '',
+      alias_count: aliasCount,
       created_at: new Date().toISOString(),
     }
 
@@ -371,6 +486,8 @@ async function processRequest(request) {
       last_rows: rowCount,
       last_max_id: maxId,
       last_source_key: path.basename(sourcePath),
+      last_session_filter: session || 'all',
+      last_alias_count: aliasCount,
       last_output: path.basename(outputPath),
     })
   } catch (error) {
