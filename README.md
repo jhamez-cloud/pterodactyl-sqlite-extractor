@@ -12,12 +12,15 @@ local `web_chats.db` contains only the normalized chat/message fields needed by 
 1. APScheduler wakes the sync worker every `SYNC_INTERVAL_SECONDS`.
 2. The worker uploads a small export plugin once and writes a request file through SFTP.
 3. The plugin on the bot exports only `messages.id > last_raw_id` to a tiny SQLite file.
-4. The backend downloads that file, parses new rows, and upserts them into `data/web_chats.db`.
+   When `TRACK_SESSION` is set, only rows from that bot session are exported.
+4. The backend downloads that file, parses new rows, canonicalizes LID/phone aliases, and
+   upserts them into `data/web_chats.db`.
 5. FastAPI serves chats and messages from the slim local database.
 
 The normal sync path downloads a few kilobytes instead of the full 100 MB+ `messages.db`.
 If the export worker is unavailable, the backend falls back to the original full-snapshot
-path unless `EXPORT_FALLBACK_FULL_SNAPSHOT=false`.
+path unless `EXPORT_FALLBACK_FULL_SNAPSHOT=false` or `TRACK_SESSION` is set (tracked sessions
+require the incremental worker so unrelated sessions are not imported).
 
 The SSH connection uses password authentication from `.env`. Set
 `SFTP_KNOWN_HOSTS_PATH` to enable strict host-key verification.
@@ -81,6 +84,7 @@ uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 | `EXPORT_POLL_SECONDS` | `0.75` | SFTP polling interval while an export runs |
 | `EXPORT_PLUGIN_STALE_SECONDS` | `120` | Heartbeat age before the worker is considered offline |
 | `EXPORT_FALLBACK_FULL_SNAPSHOT` | `true` | Fall back to the full `.db` download if export fails |
+| `TRACK_SESSION` | `1` | Bot session index to mirror (`session2` in `config.json`); set empty to export all sessions |
 | `CORS_ORIGINS` | `["http://localhost:3000"]` | JSON array of allowed frontend origins |
 
 `CORS_ORIGINS` must be valid JSON when set through the environment.
