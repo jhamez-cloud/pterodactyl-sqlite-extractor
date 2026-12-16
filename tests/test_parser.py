@@ -62,6 +62,31 @@ def test_prefers_remote_jid_alt_over_lid():
     assert parsed["from_me"] == 1
 
 
+def test_uses_contact_alias_when_lid_has_no_remote_jid_alt():
+    key = {
+        "id": "MSG-3",
+        "remoteJid": "998877665544@lid",
+        "fromMe": False,
+    }
+    parsed = parse_baileys_payload(
+        json.dumps(
+            {
+                "content": {
+                    "key": key,
+                    "message": {"conversation": "From LID only"},
+                    "pushName": "Alice",
+                }
+            }
+        ),
+        contact_aliases={"998877665544@lid": "15550003333@s.whatsapp.net"},
+    )
+
+    assert parsed is not None
+    assert parsed["chat_jid"] == "15550003333@s.whatsapp.net"
+    assert parsed["phone_number"] == "15550003333"
+    assert parsed["from_me"] == 0
+
+
 def test_extracts_media_captions():
     parsed = parse_baileys_payload(
         payload(**{"content.message": {"imageMessage": {"caption": "Holiday"}}})
