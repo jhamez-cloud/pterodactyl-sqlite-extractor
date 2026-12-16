@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS sync_state (
     last_remote_mtime REAL DEFAULT 0,
     last_raw_id INTEGER DEFAULT 0,
     last_raw_source TEXT,
+    last_tracked_session TEXT,
     last_source_fingerprint TEXT,
     last_sync_mode TEXT,
     last_download_bytes INTEGER NOT NULL DEFAULT 0,
@@ -79,6 +80,7 @@ def _add_missing_columns(conn: sqlite3.Connection) -> None:
     migrations = {
         "sync_state": {
             "last_raw_source": "TEXT",
+            "last_tracked_session": "TEXT",
             "last_source_fingerprint": "TEXT",
             "last_sync_mode": "TEXT",
             "last_download_bytes": "INTEGER NOT NULL DEFAULT 0",
