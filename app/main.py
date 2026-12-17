@@ -114,7 +114,7 @@ def get_chat_messages(
         ).fetchone()[0]
         rows = db.execute(
             """
-            SELECT id, from_me, content, msg_type, timestamp
+            SELECT id, from_me, content, msg_type, timestamp, is_deleted
             FROM messages
             WHERE chat_jid = ?
             ORDER BY timestamp DESC, id DESC

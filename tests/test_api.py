@@ -26,11 +26,20 @@ def test_api_lists_chats_and_messages(tmp_path, monkeypatch):
         )
         conn.executemany(
             """
-            INSERT INTO messages (id, chat_jid, from_me, content, msg_type, timestamp)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO messages
+                (id, chat_jid, from_me, content, msg_type, timestamp, is_deleted)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             [
-                ("m1", "15550001111@s.whatsapp.net", 0, "Hi", "text", "2025-01-01T11:00:00.000Z"),
+                (
+                    "m1",
+                    "15550001111@s.whatsapp.net",
+                    0,
+                    "Hi",
+                    "text",
+                    "2025-01-01T11:00:00.000Z",
+                    0,
+                ),
                 (
                     "m2",
                     "15550001111@s.whatsapp.net",
@@ -38,6 +47,7 @@ def test_api_lists_chats_and_messages(tmp_path, monkeypatch):
                     "Latest",
                     "text",
                     "2025-01-01T12:00:00.000Z",
+                    1,
                 ),
             ],
         )
@@ -52,6 +62,7 @@ def test_api_lists_chats_and_messages(tmp_path, monkeypatch):
         assert messages.status_code == 200
         body = messages.json()
         assert [message["id"] for message in body["messages"]] == ["m1", "m2"]
+        assert [message["is_deleted"] for message in body["messages"]] == [0, 1]
         assert len(body["grouped"]["sent_by_me"]) == 1
 
         renamed = client.patch(
