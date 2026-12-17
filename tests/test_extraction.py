@@ -23,7 +23,17 @@ def _create_raw_db(path):
     return conn
 
 
-def _insert(conn, mid, remote_jid, text, *, from_me=False, alt_jid=None, created_at=None):
+def _insert(
+    conn,
+    mid,
+    remote_jid,
+    text,
+    *,
+    from_me=False,
+    alt_jid=None,
+    created_at=None,
+    deleted=False,
+):
     key = {"id": mid, "remoteJid": remote_jid, "fromMe": from_me}
     if alt_jid:
         key["remoteJidAlt"] = alt_jid
@@ -35,8 +45,8 @@ def _insert(conn, mid, remote_jid, text, *, from_me=False, alt_jid=None, created
         }
     }
     conn.execute(
-        "INSERT INTO messages (mid, m, createdAt) VALUES (?, ?, ?)",
-        (mid, json.dumps(data), created_at or "2025-01-01 10:00:00 +00:00"),
+        'INSERT INTO messages (mid, m, "delete", createdAt) VALUES (?, ?, ?, ?)',
+        (mid, json.dumps(data), 1 if deleted else 0, created_at or "2025-01-01 10:00:00 +00:00"),
     )
 
 
@@ -83,21 +93,55 @@ def test_extracts_only_individual_chats_and_advances_cursor(tmp_path, monkeypatc
     assert cursor_again == cursor
 
 
-def test_cursor_advances_past_deleted_rows(tmp_path):
+def test_deleted_rows_are_imported_with_deleted_flag(tmp_path):
     raw_path = tmp_path / "raw_bot.db"
     web_path = tmp_path / "web_chats.db"
 
     raw = _create_raw_db(raw_path)
-    _insert(raw, "deleted", "15550001111@s.whatsapp.net", "Gone")
-    raw.execute('UPDATE messages SET "delete" = 1 WHERE mid = ?', ("deleted",))
+    _insert(raw, "deleted", "15550001111@s.whatsapp.net", "Gone", deleted=True)
+    raw.commit()
+
+    init_web_db(web_path)
+    with web_db_session(web_path) as web:
+        added, cursor = extract_new_messages(web, 0, raw_path)
+        message = web.execute(
+            "SELECT content, is_deleted FROM messages WHERE id = ?",
+            ("deleted",),
+        ).fetchone()
+
+    assert added == 1
+    assert cursor == 1
+    assert message["content"] == "Gone"
+    assert message["is_deleted"] == 1
+
+
+def test_existing_message_is_marked_deleted_when_reexported(tmp_path):
+    raw_path = tmp_path / "raw_bot.db"
+    web_path = tmp_path / "web_chats.db"
+
+    raw = _create_raw_db(raw_path)
+    _insert(raw, "later", "15550001111@s.whatsapp.net", "Delete me later")
     raw.commit()
 
     init_web_db(web_path)
     with web_db_session(web_path) as web:
         added, cursor = extract_new_messages(web, 0, raw_path)
 
-    assert added == 0
-    assert cursor == 1
+    assert added == 1
+    raw.execute('UPDATE messages SET "delete" = 1 WHERE mid = ?', ("later",))
+    raw.commit()
+
+    with web_db_session(web_path) as web:
+        added_again, cursor_again = extract_new_messages(web, cursor, raw_path)
+        message = web.execute(
+            "SELECT content, is_deleted FROM messages WHERE id = ?",
+            ("later",),
+        ).fetchone()
+
+    assert added_again == 0
+    assert cursor_again == cursor
+    assert message["content"] == "Delete me later"
+    assert message["is_deleted"] == 1
 
 
 def test_rename_survives_later_sync_and_new_message_updates_preview(tmp_path, monkeypatch):

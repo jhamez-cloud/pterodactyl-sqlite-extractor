@@ -515,7 +515,7 @@ def extract_new_messages(
             """
             SELECT id, mid, m, createdAt, "delete"
             FROM messages
-            WHERE id > ?
+            WHERE id > ? OR COALESCE("delete", 0) != 0
             ORDER BY id ASC
             """,
             (last_raw_id,),
@@ -527,8 +527,7 @@ def extract_new_messages(
         for row in rows:
             raw_id = int(row["id"])
             max_id = max(max_id, raw_id)
-            if int(row["delete"] or 0) != 0:
-                continue
+            is_deleted = 1 if int(row["delete"] or 0) != 0 else 0
 
             parsed = parse_baileys_payload(
                 row["m"],
@@ -544,10 +543,15 @@ def extract_new_messages(
             )
 
             existing = web_db.execute(
-                "SELECT 1 FROM messages WHERE id = ?",
+                "SELECT is_deleted FROM messages WHERE id = ?",
                 (parsed["mid"],),
             ).fetchone()
             if existing is not None:
+                if is_deleted and not int(existing["is_deleted"] or 0):
+                    web_db.execute(
+                        "UPDATE messages SET is_deleted = 1 WHERE id = ?",
+                        (parsed["mid"],),
+                    )
                 continue
 
             web_db.execute(
@@ -589,8 +593,8 @@ def extract_new_messages(
             web_db.execute(
                 """
                 INSERT INTO messages
-                    (id, chat_jid, from_me, content, msg_type, timestamp)
-                VALUES (?, ?, ?, ?, ?, ?)
+                    (id, chat_jid, from_me, content, msg_type, timestamp, is_deleted)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     parsed["mid"],
@@ -599,6 +603,7 @@ def extract_new_messages(
                     parsed["content"],
                     parsed["msg_type"],
                     timestamp,
+                    is_deleted,
                 ),
             )
             added += 1
