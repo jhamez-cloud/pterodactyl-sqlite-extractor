@@ -209,3 +209,9 @@ def test_request_export_includes_optional_session_filter():
 def test_js_plugin_version_matches_python_constant():
     plugin = Path(__file__).resolve().parent.parent / "app" / "remote" / "zz-wa-export.js"
     assert f"const PLUGIN_VERSION = {EXPORT_PLUGIN_VERSION}\n" in plugin.read_text()
+
+
+def test_js_plugin_reexports_deleted_rows_regardless_of_cursor():
+    plugin = Path(__file__).resolve().parent.parent / "app" / "remote" / "zz-wa-export.js"
+    source = plugin.read_text()
+    assert "COALESCE(deleted, 0) != 0" in source

@@ -18,7 +18,7 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
-EXPORT_PLUGIN_VERSION = 5
+EXPORT_PLUGIN_VERSION = 6
 EXPORT_PLUGIN_FILENAME = "zz-wa-export.js"
 REQUEST_FILENAME = "wa_export_request.json"
 STATUS_FILENAME = "wa_export_worker.json"

@@ -2,14 +2,14 @@
 
 // Lightweight incremental exporter for the Pterodactyl WhatsApp bot.
 // The FastAPI backend drops a request JSON into /levanter/temp, this worker
-// exports only messages.id > cursor to a tiny SQLite file, then publishes it
-// atomically for SFTP download.
+// exports messages.id > cursor plus rows already marked deleted to a tiny
+// SQLite file, then publishes it atomically for SFTP download.
 
 const fs = require('fs')
 const path = require('path')
 const sqlite3 = require('sqlite3')
 
-const PLUGIN_VERSION = 5
+const PLUGIN_VERSION = 6
 const ROOT = path.resolve(__dirname, '..')
 const TEMP_DIR = path.join(ROOT, 'temp')
 const REQUEST_FILE = path.join(TEMP_DIR, 'wa_export_request.json')
@@ -379,17 +379,21 @@ async function processRequest(request) {
           ? await all(
               target,
               'SELECT id, mid, chat, fromMe, ts, key, raw, edits, deleted ' +
-                'FROM src.messages WHERE id > ? AND session = ? ORDER BY id',
-              [effectiveCursor, session]
+                'FROM src.messages WHERE session = ? ' +
+                'AND (id > ? OR COALESCE(deleted, 0) != 0) ORDER BY id',
+              [session, effectiveCursor]
             )
           : await all(
               target,
               'SELECT id, mid, chat, fromMe, ts, key, raw, edits, deleted ' +
-                'FROM src.messages WHERE id > ? ORDER BY id',
+                'FROM src.messages ' +
+                'WHERE id > ? OR COALESCE(deleted, 0) != 0 ORDER BY id',
               [effectiveCursor]
             )
       rowCount = rows.length
-      maxId = rows.length ? Number(rows[rows.length - 1].id) : effectiveCursor
+      maxId = rows.length
+        ? Math.max(effectiveCursor, Number(rows[rows.length - 1].id))
+        : effectiveCursor
 
       await run(
         target,
@@ -420,9 +424,10 @@ async function processRequest(request) {
       await writeContactAliases(target, aliases)
       aliasCount = aliases.size
     } else if (columnNames.has('m')) {
+      const deletedClause = columnNames.has('delete') ? ' OR COALESCE("delete", 0) != 0' : ''
       const countRow = await get(
         target,
-        'SELECT COUNT(*) AS count FROM src.messages WHERE id > ?',
+        `SELECT COUNT(*) AS count FROM src.messages WHERE id > ?${deletedClause}`,
         [effectiveCursor]
       )
       const maxRow = await get(
@@ -432,11 +437,11 @@ async function processRequest(request) {
       )
 
       rowCount = Number(countRow?.count || 0)
-      maxId = Number(maxRow?.max_id || effectiveCursor)
+      maxId = Math.max(effectiveCursor, Number(maxRow?.max_id || 0))
       await run(
         target,
         `CREATE TABLE messages AS SELECT * FROM src.messages ` +
-          `WHERE id > ${effectiveCursor} ORDER BY id`
+          `WHERE id > ${effectiveCursor}${deletedClause} ORDER BY id`
       )
       await run(
         target,
