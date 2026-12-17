@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS messages (
     content TEXT NOT NULL,
     msg_type TEXT NOT NULL,
     timestamp TEXT NOT NULL,
+    is_deleted INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY (chat_jid) REFERENCES chats(jid) ON DELETE CASCADE
 );
 
@@ -88,6 +89,9 @@ def _add_missing_columns(conn: sqlite3.Connection) -> None:
         },
         "chats": {
             "is_renamed": "INTEGER NOT NULL DEFAULT 0",
+        },
+        "messages": {
+            "is_deleted": "INTEGER NOT NULL DEFAULT 0",
         },
     }
 
