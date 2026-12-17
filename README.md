@@ -11,8 +11,9 @@ local `web_chats.db` contains only the normalized chat/message fields needed by 
 
 1. APScheduler wakes the sync worker every `SYNC_INTERVAL_SECONDS`.
 2. The worker uploads a small export plugin once and writes a request file through SFTP.
-3. The plugin on the bot exports only `messages.id > last_raw_id` to a tiny SQLite file.
-   When `TRACK_SESSION` is set, only rows from that bot session are exported.
+3. The plugin on the bot exports `messages.id > last_raw_id` plus rows already marked
+   deleted to a tiny SQLite file. When `TRACK_SESSION` is set, only rows from that bot
+   session are exported.
 4. The backend downloads that file, parses new rows, canonicalizes LID/phone aliases, and
    upserts them into `data/web_chats.db`.
 5. FastAPI serves chats and messages from the slim local database.
@@ -131,6 +132,10 @@ the panel's `/server/<uuid>/files/edit` URL.
   `@s.whatsapp.net` thread from splitting into two contacts.
 - Local renames set `chats.is_renamed = 1`; subsequent syncs update the last message and
   timestamp but preserve the chosen name.
+- Deleted WhatsApp messages are retained with their original content and stored with
+  `messages.is_deleted = 1`. The export worker re-exports deleted rows on later syncs so an
+  already-imported message is marked deleted without re-downloading the full database.
+- The API returns `is_deleted` on every message so the reader can render a deleted marker.
 - The extractor only advances its cursor after parsing a snapshot. If extraction fails, the
   next scheduled sync retries from the same cursor.
 - If the bot has not loaded the export plugin yet, the API status shows a full-snapshot sync.
